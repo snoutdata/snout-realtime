@@ -33,7 +33,6 @@ use crate::engineio::{self, Packet as EPacket};
 use crate::handlers::{self, Call, Op};
 use crate::hub::{self, Inbox, Out, Outbox, Sub, TenantRt, TopicKey};
 use crate::inspect::{self, Event, Kind};
-use crate::jwt;
 use crate::protocol::Encoding;
 use crate::socket::{self, Accepted, now_secs, payload_limit};
 use crate::socketio::{self, Kind as SKind, Packet as SPacket};
@@ -596,7 +595,7 @@ impl Session {
 			self.connect_error(&nsp, "Too many connections per second", None);
 			return;
 		}
-		let claims = match jwt::authorize(&token, &tenant.jwt_secret, now_secs()) {
+		let claims = match tenant.authorize(&token, now_secs()).await {
 			Ok(c) => c,
 			Err(e) => {
 				self.connect_error(&nsp, &e.message(), None);

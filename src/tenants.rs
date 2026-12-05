@@ -8,6 +8,9 @@
 //!
 //! The project's JWT secret and its database password are encrypted at rest with `DB_ENC_KEY`
 //! (AES-256-GCM, the key a SHA-256 of the variable, a fresh 96-bit nonce per value).
+//!
+//! A project's own signing keys (`external_keys`, `keys.rs`) are public keys and a URL, kept in
+//! `settings` as they came.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,10 +21,17 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio_postgres::NoTls;
+
+use crate::jwt::{self, TokenError};
+use crate::keys::{ExternalKeys, KeysConfig};
+
+/// The longest a token from `Tenant::exchange` lasts, in seconds: one request's worth, so a copy
+/// that leaked from the host is worth little, and the front door asks again after.
+pub const EXCHANGED_FOR: i64 = 60;
 
 /// What a tenant registration says, as `tenantPayload` sends it.
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +62,10 @@ pub struct TenantBody {
 	/// server cannot know.
 	#[serde(default)]
 	pub postgres_changes_refusal: Option<String>,
+	/// The project's own signing keys, for tokens its backend signs (`keys.rs`). None: only the
+	/// project's secret signs.
+	#[serde(default)]
+	pub external_keys: Option<KeysConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,6 +110,9 @@ pub struct Tenant {
 	/// The sentence a postgres_changes request is refused with when `database` is `None`; the
 	/// generic one (`NO_CHANGES`) when this is `None` too.
 	pub postgres_changes_refusal: Option<String>,
+	/// The project's own signing keys and the cache of the ones at its URL, shared by every
+	/// connection to the tenant. None: only the project's secret signs.
+	pub external: Option<Arc<ExternalKeys>>,
 }
 
 /// What a client asking for postgres_changes is told when the tenant has none and was given no
@@ -111,6 +128,45 @@ fn refusal_of(text: Option<&str>) -> Option<String> {
 }
 
 impl Tenant {
+	/// Verify a client's token and return its claims: an RS256, ES256 or EdDSA token against the
+	/// project's own keys when it has registered some, anything else against its secret exactly
+	/// as before.
+	pub async fn authorize(&self, token: &str, now: i64) -> Result<Map<String, Value>, TokenError> {
+		match &self.external {
+			Some(keys) if ExternalKeys::handles(token) => keys.authorize(token, now).await,
+			_ => jwt::authorize(token, &self.jwt_secret, now),
+		}
+	}
+
+	/// A token signed with one of the project's own keys, exchanged for one the project's secret
+	/// signs, so the data API and storage (which know only the secret) can take it (feedback 16.1,
+	/// decision 4). The front door asks, on a request that carries such a token; nothing else does.
+	///
+	/// The token passes exactly the checks a socket's does (`ExternalKeys::authorize`: client roles
+	/// only, `exp`, iss/aud), and the answer carries the same claims with `exp` cut to at most
+	/// `EXCHANGED_FOR` from now. So it opens nothing the token itself did not; only the signature
+	/// changes, and the project's own key never reaches the data API. A token for the secret, or a
+	/// tenant with no keys, is refused: there is nothing to exchange.
+	pub async fn exchange(&self, token: &str, now: i64) -> Result<(String, i64), TokenError> {
+		let Some(keys) = &self.external else {
+			return Err(TokenError::Signer);
+		};
+		if !ExternalKeys::handles(token) {
+			return Err(TokenError::Signer);
+		}
+		let mut claims = keys.authorize(token, now).await?;
+		let exp = claims
+			.get("exp")
+			.and_then(Value::as_i64)
+			.unwrap_or(now)
+			.min(now + EXCHANGED_FOR);
+		claims.insert("exp".into(), Value::from(exp));
+		Ok((
+			jwt::sign_hs256(&Value::Object(claims), &self.jwt_secret),
+			exp,
+		))
+	}
+
 	/// The row the tenant API answers with. No secret in it.
 	pub fn public_json(&self) -> Value {
 		json!({
@@ -125,6 +181,7 @@ impl Tenant {
 			"private_only": self.private_only,
 			"presence_enabled": self.presence_enabled,
 			"postgres_changes": self.database.is_some(),
+			"external_keys": self.external.as_ref().map(|k| &k.config),
 		})
 	}
 }
@@ -223,6 +280,9 @@ pub fn from_body(body: &TenantBody) -> Result<Tenant, TenantError> {
 	if body.jwt_secret.is_empty() {
 		return Err(TenantError::Invalid("jwt_secret can't be blank".into()));
 	}
+	if let Some(config) = &body.external_keys {
+		crate::keys::check_config(config).map_err(TenantError::Invalid)?;
+	}
 	let database = match body
 		.extensions
 		.iter()
@@ -266,6 +326,10 @@ pub fn from_body(body: &TenantBody) -> Result<Tenant, TenantError> {
 		presence_enabled: body.presence_enabled.unwrap_or(false),
 		database,
 		postgres_changes_refusal: refusal_of(body.postgres_changes_refusal.as_deref()),
+		external: body
+			.external_keys
+			.clone()
+			.map(|c| Arc::new(ExternalKeys::new(c))),
 	})
 }
 
@@ -315,6 +379,7 @@ impl Registry {
 			"private_only": t.private_only,
 			"presence_enabled": t.presence_enabled,
 			"postgres_changes_refusal": t.postgres_changes_refusal,
+			"external_keys": t.external.as_ref().map(|k| &k.config),
 		})
 	}
 
@@ -376,6 +441,11 @@ impl Registry {
 			postgres_changes_refusal: refusal_of(
 				as_string(settings, "postgres_changes_refusal").as_deref(),
 			),
+			external: settings
+				.get("external_keys")
+				.filter(|v| !v.is_null())
+				.and_then(|v| serde_json::from_value::<KeysConfig>(v.clone()).ok())
+				.map(|c| Arc::new(ExternalKeys::new(c))),
 			external_id,
 			database,
 		})
@@ -473,6 +543,96 @@ impl Registry {
 mod tests {
 	use super::*;
 
+	/// A tenant with secret `s` and, when given, an Ed25519 key `k1` of its own; and that key's signer.
+	fn with_keys(keys: bool) -> (Tenant, ring::signature::Ed25519KeyPair) {
+		use ring::signature::KeyPair;
+		let pkcs8 =
+			ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+				.unwrap();
+		let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+		let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
+		let mut body =
+			json!({"name": "abc", "external_id": "abc", "jwt_secret": "s", "extensions": []});
+		if keys {
+			body["external_keys"] =
+				json!({"jwks": {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": x}]}});
+		}
+		(
+			from_body(&serde_json::from_value(body).unwrap()).unwrap(),
+			pair,
+		)
+	}
+
+	fn signed(pair: &ring::signature::Ed25519KeyPair, claims: Value) -> String {
+		let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+		let head = b64(json!({"alg": "EdDSA", "kid": "k1"}).to_string().as_bytes());
+		let body = b64(claims.to_string().as_bytes());
+		let sig = pair.sign(format!("{head}.{body}").as_bytes());
+		format!("{head}.{body}.{}", b64(sig.as_ref()))
+	}
+
+	#[tokio::test]
+	async fn an_exchange_keeps_the_claims_signs_with_the_secret_and_lasts_a_minute_at_most() {
+		let (t, pair) = with_keys(true);
+		let token = signed(
+			&pair,
+			json!({"sub": "staff-7", "role": "snout_member", "exp": 5000, "shop": "s1"}),
+		);
+		let (out, exp) = t.exchange(&token, 1000).await.unwrap();
+		assert_eq!(exp, 1000 + EXCHANGED_FOR);
+		let claims = jwt::verify(&out, "s", 1000).unwrap();
+		assert_eq!(
+			(
+				claims["sub"].as_str(),
+				claims["shop"].as_str(),
+				claims["role"].as_str()
+			),
+			(Some("staff-7"), Some("s1"), Some("snout_member"))
+		);
+		assert_eq!(claims["exp"], json!(1000 + EXCHANGED_FOR));
+		// A token about to end keeps its own end.
+		let soon = signed(&pair, json!({"role": "snout_app", "exp": 1010}));
+		assert_eq!(t.exchange(&soon, 1000).await.unwrap().1, 1010);
+	}
+
+	#[tokio::test]
+	async fn an_exchange_refuses_what_a_socket_would_and_anything_for_the_secret() {
+		let (t, pair) = with_keys(true);
+		for claims in [
+			json!({"role": "snout_server", "exp": 5000}),
+			json!({"role": "service_role", "exp": 5000}),
+			json!({"role": "snout_member"}),
+			json!({"role": "snout_member", "exp": 900}),
+		] {
+			assert!(
+				t.exchange(&signed(&pair, claims.clone()), 1000)
+					.await
+					.is_err(),
+				"{claims}"
+			);
+		}
+		// A token the secret signs is never exchanged: it needs none, and a server one must not
+		// come out the other side as anything.
+		let ours = jwt::sign_hs256(&json!({"role": "snout_server", "exp": 5000}), "s");
+		assert_eq!(
+			t.exchange(&ours, 1000).await.unwrap_err(),
+			TokenError::Signer
+		);
+		// Another key's token is refused, and a tenant with no keys exchanges nothing.
+		let (_, stranger) = with_keys(true);
+		let theirs = signed(&stranger, json!({"role": "snout_member", "exp": 5000}));
+		assert_eq!(
+			t.exchange(&theirs, 1000).await.unwrap_err(),
+			TokenError::Signature
+		);
+		let (bare, pair) = with_keys(false);
+		let token = signed(&pair, json!({"role": "snout_member", "exp": 5000}));
+		assert_eq!(
+			bare.exchange(&token, 1000).await.unwrap_err(),
+			TokenError::Signer
+		);
+	}
+
 	#[test]
 	fn sealing_round_trips_and_a_wrong_key_says_so() {
 		let s = Sealer::new("one key");
@@ -501,6 +661,48 @@ mod tests {
 			(5432, "snoutdata_realtime", 100)
 		);
 		assert_eq!(t.max_joins_per_second, 100);
+	}
+
+	#[tokio::test]
+	async fn a_tenants_own_keys_are_checked_kept_and_read_back() {
+		let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "a",
+			"x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]});
+		let body: TenantBody = serde_json::from_value(json!({
+			"external_id": "x", "jwt_secret": "a-secret-long-enough-for-hs256", // gitleaks:allow (a test value)
+			"external_keys": {"jwks": jwks, "issuer": "https://bamboo.example"}
+		}))
+		.unwrap();
+		let t = from_body(&body).unwrap();
+		assert_eq!(
+			t.external.as_ref().unwrap().config.issuer.as_deref(),
+			Some("https://bamboo.example")
+		);
+		let registry = Registry::new("postgres://unused", "a key");
+		let sealed = registry.sealer.seal(&t.jwt_secret);
+		let back = registry
+			.tenant_of_row("x".into(), &sealed, &Registry::settings_json(&t), None)
+			.unwrap();
+		assert_eq!(
+			back.external.as_ref().unwrap().config,
+			t.external.as_ref().unwrap().config
+		);
+		assert_eq!(
+			t.public_json()["external_keys"]["issuer"],
+			"https://bamboo.example"
+		);
+		// The project's own secret still signs, beside the keys.
+		let ours = jwt::sign_hs256(&json!({"role": "snout_member", "exp": 2000}), &t.jwt_secret);
+		assert!(back.authorize(&ours, 1000).await.is_ok());
+		// A registration with nothing usable is refused, not stored.
+		let bad: TenantBody = serde_json::from_value(json!({
+			"external_id": "x", "jwt_secret": "s", "external_keys": {"jwks_url": "http://insecure.example"}
+		}))
+		.unwrap();
+		assert!(from_body(&bad).is_err());
+		// Without the field: no keys, exactly as before.
+		let none: TenantBody =
+			serde_json::from_value(json!({"external_id": "x", "jwt_secret": "s"})).unwrap();
+		assert!(from_body(&none).unwrap().external.is_none());
 	}
 
 	#[test]

@@ -15,6 +15,7 @@ pub mod handlers;
 pub mod hub;
 pub mod inspect;
 pub mod jwt;
+pub mod keys;
 pub mod layout;
 pub mod messages;
 pub mod pgoutput;

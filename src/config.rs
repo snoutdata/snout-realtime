@@ -10,6 +10,7 @@
 //! | `METRICS_JWT_SECRET` | none, required | yes | Signs `/metrics`' bearer token |
 //! | `DB_ENC_KEY` | none, required | yes | Encrypts each tenant's JWT secret and database password at rest |
 //! | `SNOUT_REALTIME_MAX_SOCKETS_PER_ADDRESS` | `100` | no | Sockets one client address may hold per project; `0` for no cap |
+//! | `SNOUT_REALTIME_EXCHANGE_KEY` | none | yes | What a front door proves itself with on `POST /api/token-exchange`; unset, that endpoint answers no one |
 //!
 //! `SECRET_KEY_BASE`, `APP_NAME`, `SEED_SELF_HOST`, `RUN_JANITOR`, `DNS_NODES`,
 //! `ERL_AFLAGS` and `DB_SSL` are accepted and ignored: they configure a BEAM cluster and a
@@ -27,6 +28,8 @@ pub struct Config {
 	pub metrics_jwt_secret: String,
 	pub encryption_key: String,
 	pub max_sockets_per_address: usize,
+	/// The key only front doors hold (`api.rs`, `door_ok`). None: the token exchange is closed.
+	pub exchange_key: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +82,9 @@ impl Config {
 				.map_err(|_| {
 					ConfigError("SNOUT_REALTIME_MAX_SOCKETS_PER_ADDRESS is not a number".into())
 				})?,
+			exchange_key: env::var("SNOUT_REALTIME_EXCHANGE_KEY")
+				.ok()
+				.filter(|v| !v.is_empty()),
 		})
 	}
 }

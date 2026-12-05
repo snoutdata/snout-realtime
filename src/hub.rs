@@ -849,6 +849,7 @@ mod tests {
 			presence_enabled: false,
 			database: None,
 			postgres_changes_refusal: None,
+			external: None,
 		};
 		let rt = hub.tenant(Arc::new(tenant));
 		let (a, mut a_rx) = outbox();

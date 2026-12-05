@@ -19,7 +19,6 @@ use crate::changes::{self, Binding};
 use crate::db::{self, AuthContext, Policies};
 use crate::hub::{self, Inbox, Out, Outbox, Sub, TenantRt, TopicKey};
 use crate::inspect::{self, Event, Kind};
-use crate::jwt;
 use crate::layout::Vocabulary;
 use crate::protocol::{self, Frame, Inbound, InboundPayload, Vsn};
 use crate::vocabulary;
@@ -595,7 +594,9 @@ impl Socket {
 		if self.channels.len() as i64 >= tenant.max_channels_per_client {
 			return Err("ChannelRateLimitReached: Too many channels".into());
 		}
-		let claims = jwt::authorize(&access_token, &tenant.jwt_secret, now_secs())
+		let claims = tenant
+			.authorize(&access_token, now_secs())
+			.await
 			.map_err(|e| e.reason())?;
 		let auth = AuthContext {
 			topic: name.to_string(),
@@ -908,7 +909,7 @@ impl Socket {
 			let Some(ch) = self.channels.get_mut(&topic) else {
 				continue;
 			};
-			match jwt::authorize(&ch.access_token, &tenant.jwt_secret, now_secs()) {
+			match tenant.authorize(&ch.access_token, now_secs()).await {
 				Ok(claims) => {
 					let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
 					ch.confirm_at = Instant::now()
@@ -940,7 +941,7 @@ impl Socket {
 		if token.starts_with("sb_") || token == ch.access_token {
 			return;
 		}
-		let claims = match jwt::authorize(&token, &tenant.jwt_secret, now_secs()) {
+		let claims = match tenant.authorize(&token, now_secs()).await {
 			Ok(c) => c,
 			Err(e) => {
 				self.shutdown(&m.topic, &e.message()).await;

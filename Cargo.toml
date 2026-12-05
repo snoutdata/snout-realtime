@@ -33,6 +33,10 @@ sha2 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"
 getrandom = "0.4"
+# A project's own signing keys (keys.rs): RS256, ES256 and EdDSA verified with ring, and the
+# JWKS URL fetched with the reqwest and rustls the other components already use.
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

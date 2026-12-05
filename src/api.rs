@@ -49,6 +49,9 @@ pub fn router(app: Arc<App>) -> Router {
 		.route("/api/tenants/{id}", get(show_tenant).delete(delete_tenant))
 		.route("/api/tenants/{id}/health", get(tenant_health))
 		.route("/api/broadcast", post(broadcast))
+		// The front doors' alone (`Tenant::exchange`): they hold the exchange key (`door_ok`), and
+		// no client path of theirs reaches it.
+		.route("/api/token-exchange", post(token_exchange))
 		.route("/api/broadcast/{topic}/events/{event}", post(broadcast_one))
 		.route("/metrics", get(metrics))
 		.layer(axum::middleware::map_response(cache_control))
@@ -147,7 +150,7 @@ pub(crate) async fn admit(
 		}
 		return Err(forbidden());
 	};
-	if let Err(e) = jwt::authorize(&token, &tenant.jwt_secret, now_secs()) {
+	if let Err(e) = tenant.authorize(&token, now_secs()).await {
 		app.hub
 			.tenant(tenant)
 			.log
@@ -461,9 +464,74 @@ async fn http_caller(
 				.map(str::to_string)
 		})
 		.ok_or_else(unauthorized)?;
-	let claims =
-		jwt::authorize(&token, &tenant.jwt_secret, now_secs()).map_err(|_| unauthorized())?;
+	let claims = tenant
+		.authorize(&token, now_secs())
+		.await
+		.map_err(|_| unauthorized())?;
 	Ok((tenant, claims))
+}
+
+/// A token signed with the project's own key, for one its secret signs (`Tenant::exchange`). The
+/// tenant from the host, the token from `Authorization: Bearer` only. 200 `{token, exp}`, or 401
+/// with the sentence a socket would get.
+/// The header a front door proves itself with on the token exchange: the same name as the
+/// functions runtime's (every door drops it from what a client sends), with the key derived for
+/// Realtime by the door's own token exchange.
+pub const DOOR_HEADER: &str = "x-snoutdata-door";
+
+/// Whether a request carries the exchange key. Never true when none is configured.
+///
+/// Without it, anything that reaches this port (another door's host, a container on the host's
+/// network) could name any project in `x-forwarded-host` and have a token of its own keys
+/// re-signed with that project's secret. A door is the only caller that holds the key.
+pub(crate) fn door_ok(headers: &HeaderMap, key: Option<&str>) -> bool {
+	let (Some(key), Some(given)) = (key, headers.get(DOOR_HEADER)) else {
+		return false;
+	};
+	let given = given.as_bytes();
+	given.len() == key.len()
+		&& given
+			.iter()
+			.zip(key.as_bytes())
+			.fold(0u8, |acc, (a, b)| acc | (a ^ b))
+			== 0
+}
+
+/// `POST /api/token-exchange`. 200 `{token, exp}`; 401 for a token that is refused, the only
+/// answer a door remembers as a no; 403 for a caller that is not a door; 503 when the tenant
+/// could not be read, which the door does not remember.
+async fn token_exchange(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+	if !door_ok(&headers, app.config.exchange_key.as_deref()) {
+		return json_response(StatusCode::FORBIDDEN, json!({ "message": "Forbidden" }));
+	}
+	let refused =
+		|message: String| json_response(StatusCode::UNAUTHORIZED, json!({ "message": message }));
+	let Some(id) = external_id(&headers) else {
+		return refused("Tenant not found in database".into());
+	};
+	let tenant = match app.registry.get(&id).await {
+		Ok(Some(t)) => t,
+		Ok(None) => return refused("Tenant not found in database".into()),
+		Err(_) => {
+			return json_response(
+				StatusCode::SERVICE_UNAVAILABLE,
+				json!({ "message": "Tenant could not be read" }),
+			);
+		}
+	};
+	let Some(token) = headers
+		.get("authorization")
+		.and_then(|v| v.to_str().ok())
+		.and_then(|v| v.split_once(' '))
+		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+		.map(|(_, t)| t.to_string())
+	else {
+		return refused("Unauthorized".into());
+	};
+	match tenant.exchange(&token, now_secs()).await {
+		Ok((token, exp)) => json_response(StatusCode::OK, json!({ "token": token, "exp": exp })),
+		Err(e) => refused(e.message()),
+	}
 }
 
 async fn broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -720,4 +788,42 @@ async fn metrics(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 		}
 	}
 	([("content-type", "text/plain; version=0.0.4")], out).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use axum::http::HeaderValue;
+
+	#[test]
+	fn the_exchange_answers_only_a_door() {
+		let key = "a-door-key-of-some-length";
+		let mut headers = HeaderMap::new();
+		// A token that would verify is not enough: what is checked first is who asks.
+		headers.insert(
+			"authorization",
+			HeaderValue::from_static("Bearer eyJhbGciOiJFZERTQSJ9.e30.c2ln"),
+		);
+		headers.insert(
+			"x-forwarded-host",
+			HeaderValue::from_static("abc.api.example"),
+		);
+		assert!(!door_ok(&headers, Some(key)), "no door header");
+		headers.insert(
+			DOOR_HEADER,
+			HeaderValue::from_static("a-door-key-of-some-lengtX"),
+		);
+		assert!(!door_ok(&headers, Some(key)), "the wrong key");
+		headers.insert(DOOR_HEADER, HeaderValue::from_static("a-door-key"));
+		assert!(!door_ok(&headers, Some(key)), "a prefix of it");
+		headers.insert(
+			DOOR_HEADER,
+			HeaderValue::from_static("a-door-key-of-some-length"),
+		);
+		assert!(door_ok(&headers, Some(key)));
+		assert!(
+			!door_ok(&headers, None),
+			"no key configured: closed to everyone"
+		);
+	}
 }

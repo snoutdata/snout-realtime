@@ -230,6 +230,7 @@ async fn a_sharded_projects_changes_come_from_every_node() {
 		presence_enabled: false,
 		database: Some(database.clone()),
 		postgres_changes_refusal: None,
+		external: None,
 	};
 	let hub = Hub::default();
 	let rt = hub.tenant(Arc::new(tenant));
@@ -452,6 +453,7 @@ async fn an_unsharded_project_is_streamed_as_before() {
 		presence_enabled: false,
 		database: Some(database.clone()),
 		postgres_changes_refusal: None,
+		external: None,
 	}));
 	let pool = snout_realtime::db::new_pool(&database, 4).unwrap();
 	snout_realtime::db::prepare(&pool).await.unwrap();

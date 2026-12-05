@@ -3,7 +3,8 @@
 //!
 //! What has to match:
 //!  - **the algorithms**: HS256, HS384 and HS512 with the project's secret. Our projects sign
-//!    HS256 with their own secret; asymmetric keys (JWKS) are not supported.
+//!    HS256 with their own secret. A project's OWN keys (RS256, ES256, EdDSA, from a JWKS it
+//!    registered) are `keys.rs`, reached through `Tenant::authorize`; never an HS* token.
 //!  - **`exp` must be in the future**, and `role` and `exp` must both be present. A NumericDate
 //!    may carry a fraction (RFC 7519); it is accepted and rounded.
 //!  - **the sentences**: "The token provided is not a valid JWT", "Token has expired N seconds
@@ -28,6 +29,9 @@ pub enum TokenError {
 	Expired(i64),
 	/// `role` or `exp` is missing.
 	MissingClaims,
+	/// A token signed with the project's own key whose claims it may not carry (`keys.rs`): the
+	/// sentence says which.
+	Claim(String),
 }
 
 impl TokenError {
@@ -39,6 +43,7 @@ impl TokenError {
 			TokenError::Signature => "JwtSignatureError: Failed to validate JWT signature".into(),
 			TokenError::Expired(ago) => format!("InvalidJWTToken: Token has expired {ago} seconds ago"),
 			TokenError::MissingClaims => "InvalidJWTToken: Fields `role` and `exp` are required in JWT".into(),
+			TokenError::Claim(why) => format!("InvalidJWTToken: {why}"),
 		}
 	}
 
@@ -48,6 +53,7 @@ impl TokenError {
 			TokenError::Expired(ago) => format!("Token has expired {ago} seconds ago"),
 			TokenError::MissingClaims => "Fields `role` and `exp` are required in JWT".into(),
 			TokenError::Malformed => "The token provided is not a valid JWT".into(),
+			TokenError::Claim(why) => why.clone(),
 			other => other.reason(),
 		}
 	}
@@ -141,7 +147,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 	a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Sign claims HS256; the admin API's tests and the metrics reader's tests use it.
+/// Sign claims HS256: `Tenant::exchange`, and the admin API's and metrics reader's tests.
 pub fn sign_hs256(claims: &Value, secret: &str) -> String {
 	let head = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
 	let body = URL_SAFE_NO_PAD.encode(claims.to_string());
